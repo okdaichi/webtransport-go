@@ -197,10 +197,7 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Session, er
 			// The specification requires excessive CONNECT streams to be reset with
 			// H3_REQUEST_REJECTED. Taking over the stream before WriteHeader was called
 			// makes sure that no response is sent.
-			str, err := httpStreamer.HTTPStream()
-			if err != nil {
-				return nil, fmt.Errorf("webtransport: take over the request stream: %w", err)
-			}
+			str := httpStreamer.HTTPStream()
 			str.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestRejected))
 			str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestRejected))
 			return nil, errors.New("webtransport: multiple sessions require flow control")
@@ -208,15 +205,8 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Session, er
 		defer sessMgr.releaseSingleSession()
 	}
 
-	// Since quic-go v0.65.0, HTTPStream doesn't send an implicit 200 response, and
-	// WriteHeader must not be called after taking over the stream: write the status
-	// first, and HTTPStream sends the header. Streams the client opens for this
-	// session before AddSession is called are buffered by the session manager.
-	w.WriteHeader(http.StatusOK)
-	str, err := httpStreamer.HTTPStream()
-	if err != nil {
-		return nil, fmt.Errorf("webtransport: take over the request stream: %w", err)
-	}
+	// HTTPStream doesn't send the response header, flushing the ResponseWriter does.
+	str := httpStreamer.HTTPStream()
 	sessID := sessionID(str.StreamID())
 	sess := newSession(
 		context.WithoutCancel(r.Context()),
@@ -227,5 +217,13 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Session, er
 		fc,
 	)
 	sessMgr.AddSession(sessID, sess)
+
+	w.WriteHeader(http.StatusOK)
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		sess.closeWithError(err, nil)
+		return nil, fmt.Errorf("webtransport: send the response header: %w", err)
+	}
+	// Capsules can't be written before the response header was sent.
+	go sess.writeToConnectStream()
 	return sess, nil
 }
