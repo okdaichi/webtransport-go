@@ -2,7 +2,6 @@ package webtransport
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -60,6 +59,15 @@ func TestSendStreamClose(t *testing.T) {
 }
 
 func TestSendStreamSessionGone(t *testing.T) {
+	t.Run("session closed", func(t *testing.T) {
+		testSendStreamSessionGone(t, func(str *SendStream) { str.closeWithSession(assert.AnError) }, assert.AnError)
+	})
+	t.Run("CancelWrite", func(t *testing.T) {
+		testSendStreamSessionGone(t, func(str *SendStream) { str.CancelWrite(1337) }, &StreamError{ErrorCode: 1337})
+	})
+}
+
+func testSendStreamSessionGone(t *testing.T, unblock func(*SendStream), expectedErr error) {
 	sendStr, recvStr := newUniStreamPair(t)
 	str := newSendStream(sendStr, nil, nil, nil, func() {})
 
@@ -83,13 +91,67 @@ func TestSendStreamSessionGone(t *testing.T) {
 	case <-time.After(scaleDuration(10 * time.Millisecond)):
 	}
 
-	str.closeWithSession(assert.AnError)
+	unblock(str)
 
 	select {
 	case err := <-errChan:
-		require.ErrorIs(t, err, assert.AnError)
+		require.ErrorIs(t, err, expectedErr)
 	case <-time.After(scaleDuration(10 * time.Millisecond)):
 		t.Fatal("Write didn't unblock")
+	}
+}
+
+type ctxSendStream struct {
+	*quic.SendStream
+	ctx context.Context
+}
+
+func (s ctxSendStream) Context() context.Context { return s.ctx }
+
+func TestSendStreamContext(t *testing.T) {
+	type ctxKey struct{}
+	sendStr, recvStr := newUniStreamPair(t)
+	str := newSendStream(ctxSendStream{sendStr, context.WithValue(sendStr.Context(), ctxKey{}, "foo")}, nil, nil, nil, func() {})
+	require.Equal(t, "foo", str.Context().Value(ctxKey{}))
+	recvStr.CancelRead(webtransportCodeToHTTPCode(42))
+	select {
+	case <-str.Context().Done():
+		require.ErrorIs(t, context.Cause(str.Context()), &StreamError{ErrorCode: 42, Remote: true})
+	case <-time.After(scaleDuration(time.Second)):
+		t.Fatal("context not canceled")
+	}
+
+	// the peer's error takes precedence over a later CancelWrite
+	sendStr, recvStr = newUniStreamPair(t)
+	str = newSendStream(sendStr, nil, nil, nil, func() {})
+	recvStr.CancelRead(webtransportCodeToHTTPCode(42))
+	<-sendStr.Context().Done()
+	str.CancelWrite(7)
+	require.ErrorIs(t, context.Cause(str.Context()), &StreamError{ErrorCode: 42, Remote: true})
+
+	sendStr, _ = newUniStreamPair(t)
+	str = newSendStream(sendStr, nil, nil, nil, func() {})
+	require.NoError(t, str.Close())
+	_, err := str.Write([]byte("foo"))
+	require.ErrorIs(t, err, ErrStreamClosed)
+
+	for _, tc := range []struct {
+		stop        func(*SendStream)
+		expectedErr error
+	}{
+		{func(s *SendStream) { s.Close() }, ErrStreamClosed},
+		{func(s *SendStream) { s.CancelWrite(42) }, &StreamError{ErrorCode: 42}},
+		{func(s *SendStream) { s.closeWithSession(assert.AnError) }, assert.AnError},
+	} {
+		sendStr, recvStr := newUniStreamPair(t)
+		str := newSendStream(sendStr, nil, nil, nil, func() {})
+		// after a WT_SESSION_GONE, the context is only canceled when the session or the stream is closed
+		recvStr.CancelRead(WTSessionGoneErrorCode)
+		<-sendStr.Context().Done()
+		time.Sleep(scaleDuration(10 * time.Millisecond))
+		require.NoError(t, str.Context().Err())
+		tc.stop(str)
+		require.ErrorIs(t, context.Cause(str.Context()), tc.expectedErr)
 	}
 }
 
@@ -270,7 +332,7 @@ func TestSendStreamWriteWhileSendingHeaderAsync(t *testing.T) {
 		{
 			name:        "close",
 			stop:        (*SendStream).Close,
-			expectedErr: errors.New("write on closed stream"),
+			expectedErr: ErrStreamClosed,
 		},
 	}
 
@@ -418,8 +480,7 @@ func TestSendStreamContextCauseLocalClose(t *testing.T) {
 	case <-time.After(scaleDuration(5 * time.Second)):
 		t.Fatal("timeout waiting for the context to be canceled")
 	}
-	// Not a reset, so the cause is passed through as the QUIC stream has it.
-	require.Equal(t, context.Cause(sendStr.Context()), context.Cause(ctx))
+	require.ErrorIs(t, context.Cause(ctx), ErrStreamClosed)
 }
 
 func TestSendStreamContextAlreadyCanceled(t *testing.T) {
@@ -430,8 +491,13 @@ func TestSendStreamContextAlreadyCanceled(t *testing.T) {
 
 	// The stream's context ended before Context was first called.
 	ctx := str.Context()
+	select {
+	case <-ctx.Done():
+	case <-time.After(scaleDuration(5 * time.Second)):
+		t.Fatal("timeout waiting for the context to be canceled")
+	}
 
-	require.Error(t, ctx.Err(), "canceled right away, not on another goroutine")
+	require.Error(t, ctx.Err())
 	var strErr *quic.StreamError
 	require.ErrorAs(t, context.Cause(ctx), &strErr)
 	require.Equal(t, quic.StreamErrorCode(1337), strErr.ErrorCode)
