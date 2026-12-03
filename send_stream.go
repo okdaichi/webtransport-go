@@ -45,16 +45,17 @@ type SendStream struct {
 	onClose func() // to remove the stream from the streamsMap
 
 	closeOnce sync.Once
-	closed    chan struct{}
-	closeErr  error
+	// Canceled by closeWithSession and CancelWrite.
+	// Write blocked on a WT_SESSION_GONE returns the cause.
+	closeCtx    context.Context
+	closeCancel context.CancelCauseFunc
+
+	ctx       context.Context // returned by Context
+	ctxCancel context.CancelCauseFunc
 
 	deadlineMu       sync.Mutex
 	writeDeadline    time.Time
 	deadlineNotifyCh chan struct{} // receives a value when deadline changes
-
-	ctxMu     sync.Mutex
-	ctx       context.Context         // set by Context
-	ctxCancel context.CancelCauseFunc // cancels ctx; nil until Context is called
 }
 
 func newSendStream(
@@ -64,14 +65,39 @@ func newSendStream(
 	queueCapsule func(capsule),
 	onClose func(),
 ) *SendStream {
+	closeCtx, closeCancel := context.WithCancelCause(context.Background())
+	ctx, ctxCancel := context.WithCancelCause(context.WithoutCancel(str.Context()))
+	context.AfterFunc(str.Context(), func() {
+		// After a WT_SESSION_GONE, closing the session (or the stream) cancels the context.
+		if cause := context.Cause(str.Context()); !isSessionGone(cause) {
+			ctxCancel(maybeConvertStreamError(cause))
+		}
+	})
 	return &SendStream{
 		str:          str,
 		fc:           fc,
 		queueCapsule: queueCapsule,
-		closed:       make(chan struct{}),
+		closeCtx:     closeCtx,
+		closeCancel:  closeCancel,
+		ctx:          ctx,
+		ctxCancel:    ctxCancel,
 		streamHdr:    hdr,
 		onClose:      onClose,
 	}
+}
+
+func isSessionGone(err error) bool {
+	strErr, ok := errors.AsType[*quic.StreamError](err)
+	return ok && strErr.ErrorCode == WTSessionGoneErrorCode
+}
+
+// cancelContext cancels the context with err,
+// unless the QUIC stream was already canceled (e.g. by the peer) for a reason other than WT_SESSION_GONE.
+func (s *SendStream) cancelContext(err error) {
+	if cause := context.Cause(s.str.Context()); cause != nil && !isSessionGone(cause) {
+		err = maybeConvertStreamError(cause)
+	}
+	s.ctxCancel(err)
 }
 
 // StreamID returns the ID of the underlying QUIC stream.
@@ -82,6 +108,7 @@ func (s *SendStream) StreamID() quic.StreamID {
 // Write writes data to the stream.
 // Write can be made to time out using [SendStream.SetWriteDeadline].
 // If the stream was canceled, the error is a [StreamError].
+// If the stream was closed, the error is [ErrStreamClosed].
 func (s *SendStream) Write(b []byte) (int, error) {
 	n, err := s.write(b)
 	var strErr *quic.StreamError
@@ -90,7 +117,7 @@ func (s *SendStream) Write(b []byte) (int, error) {
 	}
 	if err != nil && !isTimeoutError(err) {
 		s.onClose()
-		s.syncContext()
+		s.cancelContext(err)
 	}
 	return n, maybeConvertStreamError(err)
 }
@@ -121,8 +148,8 @@ func (s *SendStream) handleSessionGoneError() error {
 			}
 		}
 		select {
-		case <-s.closed:
-			return s.closeErr
+		case <-s.closeCtx.Done():
+			return context.Cause(s.closeCtx)
 		case <-timerCh:
 			return os.ErrDeadlineExceeded
 		case <-s.deadlineNotifyCh:
@@ -228,6 +255,9 @@ func (s *SendStream) maybeSendStreamHeader() error {
 // Write will unblock immediately, and future calls to Write will fail.
 // When called multiple times it is a no-op.
 func (s *SendStream) CancelWrite(e StreamErrorCode) {
+	s.closeCancel(&StreamError{ErrorCode: e})
+	s.cancelContext(&StreamError{ErrorCode: e})
+
 	// if a Goroutine is already sending the header, return immediately
 	s.streamHdrMu.Lock()
 	if s.writeErr != nil {
@@ -249,7 +279,6 @@ func (s *SendStream) CancelWrite(e StreamErrorCode) {
 			s.str.SetReliableBoundary()
 			s.str.CancelWrite(webtransportCodeToHTTPCode(e))
 			s.onClose()
-			s.syncContext()
 		}()
 		return
 	}
@@ -257,21 +286,22 @@ func (s *SendStream) CancelWrite(e StreamErrorCode) {
 
 	s.str.CancelWrite(webtransportCodeToHTTPCode(e))
 	s.onClose()
-	s.syncContext()
 }
 
 func (s *SendStream) closeWithSession(err error) {
 	s.closeOnce.Do(func() {
-		s.closeErr = err
 		s.str.CancelWrite(WTSessionGoneErrorCode)
-		close(s.closed)
-		s.syncContext()
+		s.closeCancel(err)
+		s.cancelContext(err)
 	})
 }
 
 // Close closes the write-direction of the stream.
 // Future calls to Write are not permitted after calling Close.
+// It must not be called concurrently with [SendStream.Write].
 func (s *SendStream) Close() error {
+	s.cancelContext(ErrStreamClosed)
+
 	// if a Goroutine is already sending the header, return immediately
 	s.streamHdrMu.Lock()
 	if s.writeErr != nil {
@@ -282,7 +312,7 @@ func (s *SendStream) Close() error {
 	if len(s.streamHdr) > 0 {
 		// Sending the stream header might block if we are blocked by flow control.
 		// Send a stream header async so that CancelWrite can return immediately.
-		s.writeErr = errors.New("write on closed stream")
+		s.writeErr = ErrStreamClosed
 		streamHdr := s.streamHdr
 		s.streamHdr = nil
 		s.streamHdrMu.Unlock()
@@ -293,7 +323,6 @@ func (s *SendStream) Close() error {
 			s.str.SetReliableBoundary()
 			_ = s.str.Close()
 			s.onClose()
-			s.syncContext()
 		}()
 		return nil
 	}
@@ -301,87 +330,16 @@ func (s *SendStream) Close() error {
 
 	s.onClose()
 	err := s.str.Close()
-	s.syncContext()
 	return maybeConvertStreamError(err)
 }
 
 // The Context is canceled as soon as the write-side of the stream is closed.
 // This happens when Close() or CancelWrite() is called, or when the peer
 // cancels the read-side of their stream.
-// The cancellation cause is set to the error that caused the stream to
-// close, or `context.Canceled` in case the stream is closed without error.
-// When the peer canceled the stream with a WebTransport error code, the cause
-// is a [StreamError] carrying that code, as Write would return it. When the
-// stream ended because its session closed, the cause is the session's close
-// error, as Write returns it. A reset with another code, such as the peer's
-// WT_SESSION_GONE before its session close arrives, keeps the QUIC stream
-// error.
-//
-// The context is done by the time Write, Close or CancelWrite returns having
-// ended the stream.
+// The cancellation cause is [ErrStreamClosed] if Close() was called, and a [StreamError] if the stream was canceled.
+// If it was canceled because the session was closed, the cause is the session's error.
 func (s *SendStream) Context() context.Context {
-	s.ctxMu.Lock()
-	defer s.ctxMu.Unlock()
-	if s.ctx == nil {
-		parent := s.str.Context()
-		s.ctx, s.ctxCancel = context.WithCancelCause(context.WithoutCancel(parent))
-		if parent.Err() == nil {
-			context.AfterFunc(parent, s.syncContext)
-		} else if cause := s.contextCause(context.Cause(parent)); cause != nil {
-			s.ctxCancel(cause)
-		}
-	}
 	return s.ctx
-}
-
-// syncContext cancels the context Context returned, if any, once the QUIC
-// stream's context has ended, so that it does not lag behind the call that
-// ended the stream. Canceling it again is a no-op.
-func (s *SendStream) syncContext() {
-	s.ctxMu.Lock()
-	cancel := s.ctxCancel
-	s.ctxMu.Unlock()
-	if cancel == nil {
-		return
-	}
-	parent := s.str.Context()
-	if parent.Err() == nil {
-		return
-	}
-	if cause := s.contextCause(context.Cause(parent)); cause != nil {
-		cancel(cause)
-	}
-}
-
-// contextCause converts the QUIC stream context's cause to what Write reports
-// for the same end of the stream. A cause it cannot convert is kept. It
-// returns nil while the stream is being reset because its session closed but
-// closeWithSession has not yet published the session's error: then
-// closeWithSession cancels the context itself, once the error is set.
-func (s *SendStream) contextCause(cause error) error {
-	streamErr, ok := errors.AsType[*quic.StreamError](cause)
-	if !ok {
-		return cause
-	}
-	if streamErr.ErrorCode == WTSessionGoneErrorCode && !streamErr.Remote {
-		// Only closeWithSession resets the stream with this code locally.
-		return s.sessionCloseErr()
-	}
-	if wtErr, err := toStreamError(streamErr); err == nil {
-		return wtErr
-	}
-	return cause
-}
-
-// sessionCloseErr returns the session's close error once closeWithSession has
-// run, and nil before.
-func (s *SendStream) sessionCloseErr() error {
-	select {
-	case <-s.closed:
-		return s.closeErr
-	default:
-		return nil
-	}
 }
 
 // SetWriteDeadline sets the deadline for future Write calls
